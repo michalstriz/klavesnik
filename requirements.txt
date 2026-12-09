@@ -1,0 +1,7 @@
+pynput
+mss
+pillow
+numpy
+rapidocr
+onnxruntime
+customtkinter
