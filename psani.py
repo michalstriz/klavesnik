@@ -61,7 +61,7 @@ def pick_error(text, i, natural, positions):
     return [c, c], 1, 1
 
 
-def build_plan(text, mistakes, natural=True):
+def build_plan(text, mistakes, natural=True, stats=None):
     if natural:
         candidates = [i for i, c in enumerate(text) if c.isalpha()]
     else:
@@ -74,18 +74,13 @@ def build_plan(text, mistakes, natural=True):
             err = pick_error(text, i, natural, positions)
             if err:
                 wrong, span, prefix = err
-                k = random.choice([0, 0, 1, 2])
-                k = min(k, len(text) - i - span)
-                while k > 0 and (
-                    any((i + span + j) in positions for j in range(k))
-                    or "\n" in text[i + span:i + span + k]
-                ):
-                    k -= 1
+                if stats is not None:
+                    kind = "swap" if span == 2 else "double" if prefix else "near"
+                    stats[kind] = stats.get(kind, 0) + 1
                 plan.extend(wrong)
-                plan.extend(text[i + span:i + span + k])
-                plan.extend([BS] * (len(wrong) - prefix + k))
-                plan.extend(text[i + prefix:i + span + k])
-                i += span + k
+                plan.extend([BS] * (len(wrong) - prefix))
+                plan.extend(text[i + prefix:i + span])
+                i += span
                 continue
         plan.append(text[i])
         i += 1
@@ -127,13 +122,13 @@ def build_delays(plan, duration, natural=True):
         if a is BS:
             w *= 0.8
             if not prev_bs:
-                w += random.uniform(2.0, 5.0) if natural else random.uniform(1.5, 3.0)
+                w += random.uniform(1.0, 2.0) if natural else random.uniform(0.6, 1.2)
             prev_bs = True
         else:
             if natural:
                 w *= char_weight(prev, a)
                 if prev_bs:
-                    w += random.uniform(0.5, 1.5)
+                    w += random.uniform(0.3, 0.8)
                 if a == "\n":
                     w += random.uniform(2.0, 6.0)
                 elif a == " ":
@@ -163,24 +158,40 @@ def press(a):
         kb.type(a)
 
 
-def compute_duration(plan, mode, value):
+def compute_duration(text_len, mode, value):
     if mode == "cpm":
-        return len(plan) / value * 60.0
+        return text_len / value * 60.0
     return value
 
 
-def worker(text, mode, value, mistakes, countdown, natural, set_status, done):
+def worker(text, mode, value, mistakes, countdown, natural, log, done):
+    n = 0
+    plan = []
     try:
         for s in range(countdown, 0, -1):
             if stop_flag.is_set():
-                set_status("Přerušeno.")
+                log("WARN", "Psani", "Preruseno klavesou ESC pred zacatkem psani.")
                 return
-            set_status(f"Začínám za {s} s - klikni do cílového okna…")
+            log("DEBUG", "Psani", f"Odpocet: {s} s")
             time.sleep(1)
 
-        plan = build_plan(text, mistakes, natural)
-        duration = compute_duration(plan, mode, value)
+        stats = {}
+        plan = build_plan(text, mistakes, natural, stats)
+        duration = compute_duration(len(text), mode, value)
         delays = build_delays(plan, duration, natural)
+        planned = sum(stats.values())
+        if planned < mistakes:
+            log("WARN", "Psani", f"Naplanovano jen {planned} z {mistakes} chyb "
+                                 "(text nema dost vhodnych mist).")
+        log("DEBUG", "Psani", f"Plan: {len(text)} znaku -> {len(plan)} uhozu, chyby {planned}/{mistakes} "
+                              f"(near {stats.get('near', 0)}, swap {stats.get('swap', 0)}, "
+                              f"double {stats.get('double', 0)}), cil {duration:.0f} s, "
+                              f"{'prirozene' if natural else 'rovnomerne'}.")
+        if delays:
+            log("DEBUG", "Psani", f"Prodlevy {min(delays) * 1000:.0f}-{max(delays) * 1000:.0f} ms.")
+        step = max(len(plan) // 10, 1)
+        late = 0
+        max_late = 0.0
         start = time.perf_counter()
         t = 0.0
         for n, (a, d) in enumerate(zip(plan, delays), 1):
@@ -188,13 +199,21 @@ def worker(text, mode, value, mistakes, countdown, natural, set_status, done):
             wait = start + t - time.perf_counter()
             if wait > 0:
                 time.sleep(wait)
+            elif -wait > 0.02:
+                late += 1
+                max_late = max(max_late, -wait)
             if stop_flag.is_set():
-                set_status("Přerušeno (ESC).")
+                log("WARN", "Psani", f"Preruseno klavesou ESC po {n - 1} z {len(plan)} uhozech.")
                 return
             press(a)
-            if n % 20 == 0:
-                set_status(f"Píšu… {n}/{len(plan)} (celkem asi {duration:.0f} s)")
-        set_status("Hotovo.")
+            if n % step == 0:
+                log("DEBUG", "Psani", f"Postup {n}/{len(plan)} uhozu.")
+        elapsed = time.perf_counter() - start
+        cpm = len(text) / elapsed * 60 if elapsed > 0 else 0
+        log("INFO", "Psani", f"Hotovo za {elapsed:.0f} s ({cpm:.0f} uhozu/min).")
+        log("DEBUG", "Psani", f"Nestihano {late}x, nejvetsi zpozdeni {max_late * 1000:.0f} ms.")
+    except Exception as e:
+        log("ERROR", "Psani", f"Psani selhalo po {max(n - 1, 0)} z {len(plan)} uhozech.", e)
     finally:
         done()
 

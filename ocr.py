@@ -1,34 +1,48 @@
 import re
 import threading
+import time
 
 import numpy as np
 
 
+DEFAULT_MAX_SIDE = 2000  # výchozí limit delší strany obrazu pro OCR (px), stejný jako ve výchozím nastavení rapidocr
 TOL = 0.5  # tolerance (násobek výšky řádku) ve prospěch zalomení
 NEAR_EDGE = 0.04  # je-li nejdelší řádek do tohoto podílu šířky výřezu od pravé hrany výběru, okraj = konec nejdelšího řádku
 
 
+def log(level, area, msg, exc=None):
+    pass
+
+
+verbose = False
+
+
+def set_verbose(flag):
+    global verbose
+    import logging
+    verbose = bool(flag)
+    logging.getLogger("RapidOCR").setLevel(logging.INFO if verbose else logging.ERROR)
+
+
 def _ink_mask(img):
-    """Maska pixelů textu (True = inkoust). Pozadí = nejčastější odstín, funguje i na tmavém."""
     g = np.array(img.convert("L"), dtype=np.int16)
     hist = np.bincount((g // 4).ravel(), minlength=64)
     bg = int(hist.argmax()) * 4 + 2
     diff = np.abs(g - bg)
     peak = int(diff.max())
     if peak < 24:
+        log("DEBUG", "OCR", "Nizky kontrast obrazu, radky se budou spojovat bez Enteru.")
         return np.zeros(g.shape, dtype=bool)
     return diff > max(24, 0.35 * peak)
 
 
 def _runs(cols):
-    """Souvislé úseky True v 1D poli jako (začátek, konec) s půlotevřeným koncem."""
     padded = np.concatenate(([0], cols.astype(np.int8), [0]))
     d = np.diff(padded)
     return list(zip(np.flatnonzero(d == 1).tolist(), np.flatnonzero(d == -1).tolist()))
 
 
 def _word_gap_limit(gaps, H):
-    """Od jaké šířky mezery (px) jde o mezeru mezi slovy, ne mezi písmeny."""
     if len(gaps) >= 4:
         g = sorted(gaps)
         best_diff, best_cut = 0.0, None
@@ -41,7 +55,6 @@ def _word_gap_limit(gaps, H):
 
 
 def _line_geometry(mask, y0, y1, H, drop_cols):
-    """Změří řádek z pixelů: levý a pravý okraj inkoustu, šířku prvního slova, mezery mezi slovy."""
     h = y1 - y0
     top = max(int(y0 + 0.2 * h), 0)
     bot = min(int(y1 - 0.2 * h) + 1, mask.shape[0])
@@ -64,11 +77,7 @@ def _line_geometry(mask, y0, y1, H, drop_cols):
             "gaps": [g for g in gaps if g >= limit]}
 
 
-def boxes_to_text(res, img):
-    """Složí text z OCR boxů. Řádek se zalomí (spojí mezerou), pokud by se první slovo
-    dalšího řádku už nevešlo do pravého okraje; jinak tam byl Enter. Okraj je pravá hrana
-    výběru myší, nebo konec nejdelšího řádku, je-li tomu okraji blízko (NEAR_EDGE).
-    Šířky se měří z pixelů obrázku, ne z odhadu OCR modelu."""
+def boxes_to_text(res, img, stats=None):
     items = []
     for box, txt, _conf in res:
         txt = txt.strip()
@@ -95,7 +104,6 @@ def boxes_to_text(res, img):
             lines.append({"yc": it["yc"], "items": [it]})
 
     mask = _ink_mask(img)
-    # svislé čáry přes celou výšku výběru (okraje, posuvník) nejsou text
     drop_cols = np.zeros(mask.shape[1], dtype=bool)
     if mask.shape[0] > 4 * H:
         drop_cols = mask.mean(axis=0) > 0.9
@@ -113,9 +121,6 @@ def boxes_to_text(res, img):
         geos.append(_line_geometry(mask, min(x["y0"] for x in its),
                                    max(x["y1"] for x in its), H, drop_cols))
 
-    # Okraj pro "vešlo by se slovo": hrana výběru myší. Pokud je nejdelší řádek blíž než
-    # NEAR_EDGE šířky výřezu od této hrany, výběr byl jen mírně volný a okraj se
-    # počítá od konce nejdelšího řádku.
     rights = [g["right"] for g in geos if g]
     if rights and margin - max(rights) <= NEAR_EDGE * margin:
         margin = max(rights)
@@ -124,30 +129,38 @@ def boxes_to_text(res, img):
     space = all_gaps[len(all_gaps) // 2] if all_gaps else 0.25 * H
     tol = TOL * H
 
+    counts = stats if stats is not None else {}
+    counts["lines"] = len(texts)
+    log("DEBUG", "OCR", f"Vyska radku {H:.0f} px, pravy okraj {margin} px, mezera mezi slovy {space:.0f} px.")
+
     out = texts[0]
     for k in range(1, len(texts)):
         if ycs[k] - ycs[k - 1] > 1.8 * H:
             out += "\n\n" + texts[k]
+            counts["paragraph"] = counts.get("paragraph", 0) + 1
             continue
         a, b = geos[k - 1], geos[k]
-        # při nejistotě raději zalomení, chybně spojený řádek se opravuje hůř
         enter = bool(a and b and margin - a["right"] >= b["first"] + space + tol)
         out += ("\n" if enter else " ") + texts[k]
+        kind = "enter" if enter else "wrap"
+        counts[kind] = counts.get(kind, 0) + 1
     return out
 
 
 _engine = None
-_requested = None  # model, o který se naposledy žádalo
-used_model = None  # model, který se opravdu načetl (může se lišit od požadovaného)
+_requested = None
+used_model = None
 _lock = threading.Lock()
 
 
-def _build(name):
+def _build(name, max_side=DEFAULT_MAX_SIDE):
     import logging
-    logging.getLogger("RapidOCR").setLevel(logging.ERROR)
+    level = logging.INFO if verbose else logging.ERROR
     from rapidocr import ModelType, OCRVersion, RapidOCR
     model_type = getattr(ModelType, name)
     engine = RapidOCR(params={
+        "Global.log_level": "info" if verbose else "error",
+        "Global.max_side_len": int(max_side),
         "Det.ocr_version": OCRVersion.PPOCRV6,
         "Det.model_type": model_type,
         "Rec.ocr_version": OCRVersion.PPOCRV6,
@@ -158,41 +171,56 @@ def _build(name):
         "Det.limit_type": "min",
         "Det.limit_side_len": 400,
     })
-    engine(np.full((64, 256, 3), 255, dtype=np.uint8))
+    rapid_logger = logging.getLogger("RapidOCR")
+    rapid_logger.setLevel(logging.ERROR)
+    try:
+        engine(np.full((64, 256, 3), 255, dtype=np.uint8))
+    finally:
+        rapid_logger.setLevel(level)
     return engine
 
 
-def load(model=None):
-    """Načte OCR engine. model = TINY / SMALL / MEDIUM. Bez parametru vrátí už načtený
-    engine (nebo načte SMALL). Jiný model než aktuální se načte znovu. Když se požadovaný
-    model nepodaří načíst, použije se SMALL (skutečný model je v used_model)."""
+def load(model=None, max_side=None):
     global _engine, _requested, used_model
     with _lock:
-        if model is None:
-            if _engine is not None:
-                return _engine
-            model = "SMALL"
-        wanted = str(model).upper()
-        if _engine is None or _requested != wanted:
+        if model is None and max_side is None and _engine is not None:
+            return _engine
+        wanted = str(model).upper() if model is not None else (_requested[0] if _requested else "SMALL")
+        side = int(max_side) if max_side is not None else (_requested[1] if _requested else DEFAULT_MAX_SIDE)
+        if _engine is None or _requested != (wanted, side):
+            t0 = time.perf_counter()
+            log("DEBUG", "OCR", f"Nacitam model {wanted} (max. strana {side} px).")
             try:
-                _engine, used_model = _build(wanted), wanted
-            except Exception:
+                _engine, used_model = _build(wanted, side), wanted
+            except Exception as e:
                 if wanted == "SMALL":
                     raise
-                _engine, used_model = _build("SMALL"), "SMALL"
-            _requested = wanted
+                log("WARN", "OCR", f"Model {wanted} se nepodarilo nacist, pouziva se SMALL.", e)
+                _engine, used_model = _build("SMALL", side), "SMALL"
+            _requested = (wanted, side)
+            log("DEBUG", "OCR", f"Model {used_model} pripraven za {time.perf_counter() - t0:.1f} s.")
         return _engine
 
 
 def _read(img):
     engine = load()
     rgb = img.convert("RGB")
+    t0 = time.perf_counter()
     res = engine(np.array(rgb), use_det=True, use_cls=False, use_rec=True)
+    dt = time.perf_counter() - t0
     if res is None or res.boxes is None or res.txts is None:
+        log("DEBUG", "OCR", f"Vstup {rgb.width}x{rgb.height} px, OCR nenaslo zadny text ({dt:.2f} s).")
         return ""
     items = [(b, t, sc) for b, t, sc in zip(res.boxes, res.txts, res.scores)
              if sc >= 0.3]
-    return boxes_to_text(items, rgb)
+    total = len(res.txts)
+    log("DEBUG", "OCR", f"Vstup {rgb.width}x{rgb.height} px, boxu {total} "
+                        f"({total - len(items)} zahozeno, skore pod 0,3), OCR {dt:.2f} s.")
+    stats = {}
+    text = boxes_to_text(items, rgb, stats)
+    log("DEBUG", "OCR", f"Radky: {stats.get('lines', 0)}, zalomeni {stats.get('wrap', 0)}x, "
+                        f"Enter {stats.get('enter', 0)}x, odstavec {stats.get('paragraph', 0)}x.")
+    return text
 
 
 def clean(txt):

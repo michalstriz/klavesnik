@@ -1,8 +1,3 @@
-"""Automatické aktualizace: kontrola nové verze, stažení, ověření a příprava souborů.
-
-Soubory se jen připraví do _update/new. Samotnou výměnu dělá apply_update.py,
-až aplikace skončí (viz start.bat), protože za běhu se vlastní soubory měnit nemají.
-"""
 import hashlib
 import json
 import re
@@ -37,6 +32,10 @@ MAX_UNPACKED = 100 * 1024 * 1024
 HEADERS = {"User-Agent": "Klavesnik-updater"}
 
 
+def log(level, area, msg, exc=None):
+    pass
+
+
 class UpdateError(Exception):
     pass
 
@@ -46,7 +45,6 @@ class Cancelled(Exception):
 
 
 def parse_version(v):
-    """'v1.0.10' -> (1, 0, 10), aby 1.0.10 bylo větší než 1.0.9."""
     nums = re.findall(r"\d+", str(v))
     if not nums:
         raise ValueError(f"Neplatná verze: {v!r}")
@@ -61,10 +59,11 @@ def same_version(a, b):
 
 
 def fetch_manifest():
-    """Stáhne a zkontroluje latest.json."""
+    log("DEBUG", "Aktualizace", f"Stahuji manifest: {MANIFEST_URL}")
     req = urllib.request.Request(MANIFEST_URL, headers=HEADERS)
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
         raw = r.read(MAX_MANIFEST + 1)
+        log("DEBUG", "Aktualizace", f"Manifest: HTTP {getattr(r, 'status', '?')}, {len(raw)} B.")
     if len(raw) > MAX_MANIFEST:
         raise UpdateError("latest.json je příliš velký.")
     m = json.loads(raw.decode("utf-8-sig"))
@@ -92,20 +91,21 @@ def fetch_manifest():
 
 
 def check(current):
-    """Vrátí manifest, pokud je k dispozici novější verze než current, jinak None."""
     m = fetch_manifest()
-    return m if parse_version(m["version"]) > parse_version(current) else None
+    newer = parse_version(m["version"]) > parse_version(current)
+    log("DEBUG", "Aktualizace", f"Nainstalovana verze {current}, nejnovejsi {m['version']} "
+                                f"({'je novejsi' if newer else 'neni novejsi'}), "
+                                f"SHA-256 v manifestu: {'ano' if m['sha256'] else 'ne'}.")
+    return m if newer else None
 
 
 def notes_text(notes):
-    """Poznámky z manifestu (text, nebo seznam odrážek) jako text k zobrazení."""
     if isinstance(notes, (list, tuple)):
         return "\n".join("• " + str(n).strip() for n in notes if str(n).strip())
     return str(notes).strip()
 
 
 def date_text(date):
-    """2026-12-20 -> 20. 12. 2026, cokoli jiného se zobrazí tak, jak je."""
     m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", date or "")
     if m:
         return f"{int(m.group(3))}. {int(m.group(2))}. {int(m.group(1))}"
@@ -117,8 +117,10 @@ def cleanup():
     for p in (ZIP_PATH, PENDING):
         try:
             p.unlink()
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as e:
+            log("DEBUG", "Aktualizace", f"Soubor {p.name} se nepodarilo smazat.", e)
 
 
 def _extract(manifest):
@@ -130,21 +132,33 @@ def _extract(manifest):
         raise UpdateError("Stažený soubor není platný zip.")
     with zf:
         infos = [i for i in zf.infolist() if not i.is_dir()]
-        names = [i.filename.replace("\\", "/") for i in infos]
-        # GitHub "Source code (zip)" má všechno v jedné složce navíc, ta se odstraní
-        strip = bool(names) and all("/" in n for n in names) and len({n.split("/")[0] for n in names}) == 1
+        entries = []
+        unsafe = 0
+        for i in infos:
+            name = i.filename.replace("\\", "/")
+            if name.startswith("/") or ".." in name.split("/"):
+                unsafe += 1
+                continue
+            entries.append((i, name))
+        if unsafe:
+            log("WARN", "Aktualizace", f"Archiv obsahuje {unsafe} polozek s nebezpecnou cestou, byly preskoceny.")
+        roots = sorted((n.rsplit("/", 1)[0] if "/" in n else "" for _, n in entries if n.split("/")[-1] == "gui.py"),
+                       key=lambda d: (d.count("/") if d else -1, d))
+        base = roots[0] if roots else ""
         total = 0
         staged = {}
-        for info, name in zip(infos, names):
-            if strip:
-                name = name.split("/", 1)[1]
-            # jen holé názvy ze seznamu povolených: cesty s '/' nebo '..' nikdy neprojdou
-            if not ALLOWED.fullmatch(name):
+        other = 0
+        for info, name in entries:
+            folder, _, fname = name.rpartition("/")
+            if folder != base or not ALLOWED.fullmatch(fname):
+                other += 1
                 continue
             total += info.file_size
             if total > MAX_UNPACKED:
                 raise UpdateError("Archiv je po rozbalení příliš velký.")
-            staged[name] = zf.read(info)
+            staged[fname] = zf.read(info)
+        log("DEBUG", "Aktualizace", f"Archiv: {len(infos)} souboru, korenova slozka '{base or '.'}', "
+                                    f"prijato {len(staged)}, preskoceno {other}.")
     missing = [n for n in REQUIRED if n not in staged]
     if missing:
         raise UpdateError("V archivu chybí " + ", ".join(missing) + ".")
@@ -154,22 +168,22 @@ def _extract(manifest):
                 compile(data, name, "exec")
             except SyntaxError as e:
                 raise UpdateError(f"{name} v archivu je poškozený ({e.msg}).")
+    log("DEBUG", "Aktualizace", "Prijate soubory: " + ", ".join(sorted(staged)) + " (syntaxe .py v poradku).")
     for name, data in staged.items():
         (STAGE_DIR / name).write_bytes(data)
     PENDING.write_text(json.dumps({"version": manifest["version"]}), encoding="utf-8")
 
 
 def download(manifest, progress=None, cancel=None):
-    """Stáhne zip, ověří ho a připraví soubory do _update/new.
-    progress(done, total) se volá průběžně (total může být 0, když server nepošle velikost).
-    cancel je threading.Event; po jeho nastavení se stahování přeruší (Cancelled)."""
     UPDATE_DIR.mkdir(exist_ok=True)
     cleanup()
     try:
         h = hashlib.sha256()
+        log("DEBUG", "Aktualizace", f"Stahuji {manifest['url']}")
         req = urllib.request.Request(manifest["url"], headers=HEADERS)
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r, open(ZIP_PATH, "wb") as f:
             total = int(r.headers.get("Content-Length") or 0)
+            log("DEBUG", "Aktualizace", f"Velikost podle serveru: {total} B.")
             if total > MAX_ZIP:
                 raise UpdateError("Archiv je příliš velký.")
             done = 0
@@ -186,8 +200,14 @@ def download(manifest, progress=None, cancel=None):
                 h.update(chunk)
                 if progress:
                     progress(done, total)
-        if manifest["sha256"] and h.hexdigest() != manifest["sha256"]:
-            raise UpdateError("Kontrolní součet nesedí, stažený soubor je poškozený.")
+        log("DEBUG", "Aktualizace", f"Stazeno {done} B.")
+        if manifest["sha256"]:
+            actual = h.hexdigest()
+            log("DEBUG", "Aktualizace", f"SHA-256: ocekavany {manifest['sha256']}, skutecny {actual}.")
+            if actual != manifest["sha256"]:
+                raise UpdateError("Kontrolní součet nesedí, stažený soubor je poškozený.")
+        else:
+            log("WARN", "Aktualizace", "Manifest neobsahuje SHA-256, stazeny soubor nelze overit.")
         _extract(manifest)
     except BaseException:
         cleanup()
@@ -195,13 +215,15 @@ def download(manifest, progress=None, cancel=None):
 
 
 def take_result():
-    """Výsledek poslední aplikované aktualizace (zapsal ho apply_update.py), a smaže ho."""
     try:
         data = json.loads(RESULT.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log("WARN", "Aktualizace", "Soubor s vysledkem aktualizace (result.json) nejde precist.", e)
         return None
     try:
         RESULT.unlink()
-    except OSError:
-        pass
+    except OSError as e:
+        log("DEBUG", "Aktualizace", "result.json se nepodarilo smazat.", e)
     return data if isinstance(data, dict) else None

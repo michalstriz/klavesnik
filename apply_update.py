@@ -1,12 +1,10 @@
-"""Aplikuje připravenou aktualizaci (_update/new) a při chybě vrátí původní soubory.
-
-Spouští ho start.bat poté, co GUI skončí s kódem 42. Používá jen standardní knihovnu.
-"""
 import json
 import os
 import re
 import shutil
 import sys
+import time
+import unicodedata
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
@@ -20,6 +18,16 @@ RESULT = UPDATE_DIR / "result.json"
 PY_NAME = re.compile(r"[A-Za-z0-9_]+\.py")  # smazat se smí jen takové .py přímo v kořeni aplikace
 
 
+def _say(level, msg):
+    try:
+        s = unicodedata.normalize("NFKD", " ".join(str(msg).split()))
+        s = "".join(c for c in s if not unicodedata.combining(c))
+        s = s.encode("ascii", "replace").decode("ascii")
+        print(f"[{time.strftime('%H:%M:%S')}] {level:<5}  [Aktualizace] {s}", flush=True)
+    except Exception:
+        pass
+
+
 def _version():
     try:
         return json.loads(PENDING.read_text(encoding="utf-8")).get("version", "")
@@ -31,8 +39,8 @@ def _write_result(ok, version, error=""):
     try:
         RESULT.write_text(json.dumps({"ok": ok, "version": version, "error": error},
                                      ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+    except OSError as e:
+        _say("WARN", f"Vysledek aktualizace se nepodarilo zapsat do result.json ({e}).")
 
 
 def _cleanup():
@@ -45,18 +53,17 @@ def _cleanup():
 
 
 def apply():
-    """True = aktualizováno, False = selhalo a vráceno zpět, None = nebylo co aplikovat."""
     files = sorted(p for p in STAGE_DIR.iterdir() if p.is_file()) if STAGE_DIR.is_dir() else []
     if not files:
+        _say("WARN", "Neni co aplikovat (slozka _update/new je prazdna nebo chybi).")
         return None
     version = _version()
     new_names = {p.name for p in files}
-    # staré .py, které v nové verzi nejsou (např. přejmenované), se smažou
     stale = sorted(p for p in APP_DIR.iterdir()
                    if p.is_file() and PY_NAME.fullmatch(p.name) and p.name not in new_names)
     shutil.rmtree(BACKUP_DIR, ignore_errors=True)
     BACKUP_DIR.mkdir(parents=True)
-    touched = []  # (název, existoval už)
+    touched = []
     removed = []
     try:
         for src in files:
@@ -73,6 +80,8 @@ def apply():
             removed.append(old.name)
             old.unlink()
     except Exception as e:
+        _say("ERROR", f"Aktualizace selhala, vracim puvodni soubory: {type(e).__name__}: {e}")
+        failed = []
         for name, existed in touched:
             dst = APP_DIR / name
             try:
@@ -84,25 +93,32 @@ def apply():
                     shutil.copy2(BACKUP_DIR / name, dst)
                 else:
                     dst.unlink()
-            except OSError:
+            except FileNotFoundError:
                 pass
+            except OSError as err:
+                failed.append(name)
+                _say("WARN", f"Soubor {name} se nepodarilo vratit zpet ({err}). "
+                             "Zkopiruj ho rucne ze slozky _update/backup.")
         for name in removed:
             try:
                 shutil.copy2(BACKUP_DIR / name, APP_DIR / name)
-            except OSError:
-                pass
+            except OSError as err:
+                failed.append(name)
+                _say("WARN", f"Smazany soubor {name} se nepodarilo obnovit ({err}). "
+                             "Zkopiruj ho rucne ze slozky _update/backup.")
+        if failed:
+            _say("ERROR", "Puvodni verzi se nepodarilo vratit cela, zkontroluj slozku _update/backup.")
+        else:
+            _say("INFO", "Puvodni verze byla vracena.")
         _write_result(False, version, str(e))
         _cleanup()
         return False
     _cleanup()
     _write_result(True, version)
+    _say("INFO", "Aktualizace dokoncena" + (f" (verze {version})." if version else "."))
     return True
 
 
 if __name__ == "__main__":
     res = apply()
-    if res is True:
-        print("Aktualizace dokoncena.")
-    elif res is False:
-        print("Aktualizace selhala, vracena puvodni verze.")
     sys.exit(1 if res is False else 0)
