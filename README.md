@@ -9,7 +9,7 @@
 - **Automatické psaní textu** – aplikace zadává text do právě aktivního okna.
 - **Nastavitelná rychlost** – rychlost lze určit v úhozech za minutu nebo nastavit celkovou dobu psaní.
 - **Překlepy** – možnost nastavit počet chyb
-- **Přirozenější průběh psaní** – kolísání rychlosti a nepravidelné prodlevy mezi znaky.
+- **Přirozenější průběh psaní** – možnost zapnout kolísání rychlosti a nepravidelné prodlevy mezi znaky.
 - **Odpočet před začátkem** – čas na přepnutí do cílového okna.
 - **Načtení textu z obrazovky (OCR)** – označ oblast obrazovky a aplikace se pokusí rozpoznat text.
 - **Výběr OCR modelu** – k dispozici jsou modely TINY, SMALL a MEDIUM.
@@ -48,7 +48,7 @@ Psaní lze přerušit klávesou **ESC**.
 
 1. Klikni na **Načíst z obrazovky (OCR)**.
 2. Tažením myši označ oblast obsahující text.
-3. Aplikace se pokusí text rozpoznat a vložit ho do textového pole.
+3. Aplikace se pokusí text rozpoznat a vloží ho do textového pole.
 
 Rozpoznávání závisí na kvalitě a čitelnosti předlohy. Výsledek je vhodné před spuštěním zkontrolovat.
 
@@ -61,6 +61,8 @@ V nabídce nastavení lze upravit:
 - světlý nebo tmavý motiv
 - OCR model
 - automatickou kontrolu aktualizací
+- maximální velikost obrazu pro OCR
+- debug režim s podrobnými výpisy do terminálu
 
 ## 📦 Závislosti
 
